@@ -116,11 +116,16 @@ def main():
     for i in range(n_gpus):
         children[i].join()
 
+    for subproc in children:
+        if subproc.exitcode != 0:
+            sys.exit(subproc.exitcode or 1)
+
 
 def run(rank, n_gpus, hps, logger: logging.Logger):
     global global_step
     if rank == 0:
-        # logger = utils.get_logger(hps.model_dir)
+        # FileHandler is not inherited across spawn; recreate the logger in the child
+        logger = utils.get_logger(hps.model_dir)
         logger.info(hps)
         # utils.check_git_hash(hps.model_dir)
         writer = SummaryWriter(log_dir=hps.model_dir)
@@ -632,7 +637,7 @@ def train_and_evaluate(
             )
         )
         sleep(1)
-        os._exit(2333333)
+        os._exit(0)
 
 
 if __name__ == "__main__":

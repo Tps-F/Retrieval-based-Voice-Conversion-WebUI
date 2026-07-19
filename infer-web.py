@@ -30,6 +30,7 @@ import warnings
 import traceback
 import threading
 import shutil
+import signal
 import logging
 
 
@@ -461,6 +462,24 @@ def change_f0(if_f0_3, sr2, version19):  # f0method8,pretrained_G14,pretrained_D
     )
 
 
+train_state = {"process": None, "stop_requested": False, "last_status": None}
+
+
+def stop_train():
+    p = train_state["process"]
+    if p is None or p.poll() is not None:
+        return i18n("当前没有正在运行的训练任务")
+    train_state["stop_requested"] = True
+    try:
+        if platform.system() == "Windows":
+            Popen("taskkill /pid %s /t /f" % p.pid, shell=True)
+        else:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+    except Exception:
+        logger.warning(traceback.format_exc())
+    return i18n("停止信号已发送")
+
+
 # but3.click(click_train,[exp_dir1,sr2,if_f0_3,save_epoch10,total_epoch11,batch_size12,if_save_latest13,pretrained_G14,pretrained_D15,gpus16])
 def click_train(
     exp_dir1,
@@ -478,6 +497,10 @@ def click_train(
     if_save_every_weights18,
     version19,
 ):
+    if train_state["process"] is not None and train_state["process"].poll() is None:
+        train_state["last_status"] = "blocked"
+        yield i18n("已有训练任务在运行, 请先停止")
+        return
     # 生成filelist
     exp_dir = "%s/logs/%s" % (now_dir, exp_dir1)
     os.makedirs(exp_dir, exist_ok=True)
@@ -607,9 +630,49 @@ def click_train(
             )
         )
     logger.info("Execute: " + cmd)
-    p = Popen(cmd, shell=True, cwd=now_dir)
-    p.wait()
-    return "训练结束, 您可查看控制台训练日志或实验文件夹下的train.log"
+    train_log = os.path.join(exp_dir, "train.log")
+    stderr_log = os.path.join(exp_dir, "train_stderr.log")
+    log_offset = os.path.getsize(train_log) if os.path.exists(train_log) else 0
+
+    def read_new_log():
+        if not os.path.exists(train_log):
+            return ""
+        with open(train_log, "r", errors="ignore") as f:
+            f.seek(log_offset)
+            return "\n".join(f.read().splitlines()[-80:])
+
+    stderr_f = open(stderr_log, "w")
+    if platform.system() == "Windows":
+        p = Popen(cmd, shell=True, cwd=now_dir, stderr=stderr_f)
+    else:
+        p = Popen(cmd, shell=True, cwd=now_dir, stderr=stderr_f, start_new_session=True)
+    train_state["process"] = p
+    train_state["stop_requested"] = False
+    train_state["last_status"] = "running"
+    try:
+        while p.poll() is None:
+            sleep(1)
+            yield read_new_log()
+    finally:
+        stderr_f.close()
+    log_tail = read_new_log()
+    if train_state["stop_requested"]:
+        train_state["last_status"] = "stopped"
+        yield log_tail + "\n" + i18n("训练已停止")
+    elif p.returncode == 0:
+        train_state["last_status"] = "success"
+        yield log_tail + "\n" + i18n(
+            "训练结束, 您可查看控制台训练日志或实验文件夹下的train.log"
+        )
+    else:
+        train_state["last_status"] = "failed"
+        try:
+            with open(stderr_log, "r", errors="ignore") as f:
+                err_tail = "\n".join(f.read().splitlines()[-30:])
+        except:
+            err_tail = ""
+        logger.warning("Training failed with exit code %s", p.returncode)
+        yield log_tail + "\n" + i18n("训练失败, 以下为错误日志") + "\n" + err_tail
 
 
 # but4.click(train_index, [exp_dir1], info3)
@@ -738,43 +801,51 @@ def train1key(
         infos.append(strr)
         return "\n".join(infos)
 
+    # 逐步流式输出, 每步只保留最终日志, 避免重复累积
+    def stream(gen):
+        msg = ""
+        for msg in gen:
+            yield "\n".join(infos + [msg])
+        infos.append(msg)
+
     # step1:处理数据
     yield get_info_str(i18n("step1:正在处理数据"))
-    [get_info_str(_) for _ in preprocess_dataset(trainset_dir4, exp_dir1, sr2, np7)]
+    yield from stream(preprocess_dataset(trainset_dir4, exp_dir1, sr2, np7))
 
     # step2a:提取音高
     yield get_info_str(i18n("step2:正在提取音高&正在提取特征"))
-    [
-        get_info_str(_)
-        for _ in extract_f0_feature(
+    yield from stream(
+        extract_f0_feature(
             gpus16, np7, f0method8, if_f0_3, exp_dir1, version19, gpus_rmvpe
         )
-    ]
+    )
 
     # step3a:训练模型
     yield get_info_str(i18n("step3a:正在训练模型"))
-    click_train(
-        exp_dir1,
-        sr2,
-        if_f0_3,
-        spk_id5,
-        save_epoch10,
-        total_epoch11,
-        batch_size12,
-        if_save_latest13,
-        pretrained_G14,
-        pretrained_D15,
-        gpus16,
-        if_cache_gpu17,
-        if_save_every_weights18,
-        version19,
+    yield from stream(
+        click_train(
+            exp_dir1,
+            sr2,
+            if_f0_3,
+            spk_id5,
+            save_epoch10,
+            total_epoch11,
+            batch_size12,
+            if_save_latest13,
+            pretrained_G14,
+            pretrained_D15,
+            gpus16,
+            if_cache_gpu17,
+            if_save_every_weights18,
+            version19,
+        )
     )
-    yield get_info_str(
-        i18n("训练结束, 您可查看控制台训练日志或实验文件夹下的train.log")
-    )
+    if train_state["last_status"] != "success":
+        yield get_info_str(i18n("训练未正常结束, 已跳过索引构建"))
+        return
 
     # step3b:训练索引
-    [get_info_str(_) for _ in train_index(exp_dir1, version19)]
+    yield from stream(train_index(exp_dir1, version19))
     yield get_info_str(i18n("全流程结束！"))
 
 
@@ -1372,7 +1443,9 @@ with gr.Blocks(title="RVC WebUI") as app:
                     but3 = gr.Button(i18n("训练模型"), variant="primary")
                     but4 = gr.Button(i18n("训练特征索引"), variant="primary")
                     but5 = gr.Button(i18n("一键训练"), variant="primary")
+                    but_stop = gr.Button(i18n("停止训练"), variant="stop")
                     info3 = gr.Textbox(label=i18n("输出信息"), value="", max_lines=10)
+                    but_stop.click(stop_train, [], info3, api_name="train_stop")
                     but3.click(
                         click_train,
                         [
